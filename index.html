@@ -4,15 +4,24 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Julio | Animal Move</title>
-<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<meta name="theme-color" content="#0a0a0a">
+<meta name="description" content="Tu diario de entrenamiento Animal Move">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Animal Move">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/png" href="/icons/favicon-64.png">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.js"></script>
 <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Montserrat:wght@400;600;800&display=swap" rel="stylesheet">
 
 <script type="module">
   import { initializeApp }        from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-  import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithEmailAndPassword,
-           createUserWithEmailAndPassword, signOut, onAuthStateChanged }
+  import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult,
+           signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged }
                                   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
-  import { getFirestore, doc, setDoc, getDoc, onSnapshot }
+  import { getFirestore, doc, onSnapshot, runTransaction }
                                   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
   const firebaseConfig = {
@@ -33,46 +42,47 @@
     auth = getAuth(app);
     db   = getFirestore(app);
 
-    onAuthStateChanged(auth, async user => {
+    // Sube los datos locales mezclándolos con lo que ya hay en la nube.
+    // Es una transacción: si otro dispositivo guardó al mismo tiempo, no se pisa nada.
+    window._cloudPush = async (localData) => {
+      const user = window._fbUser;
+      if (!user) throw new Error('sin sesión');
+      const ref = doc(db, "users", user.uid);
+      return runTransaction(db, async tx => {
+        const snap = await tx.get(ref);
+        const cloud = snap.exists() ? snap.data().fitlog : null;
+        const merged = window._mergeData(localData, cloud);
+        tx.set(ref, { fitlog: JSON.parse(JSON.stringify(merged)), updatedAt: Date.now() }, { merge: true });
+        return merged;
+      });
+    };
+
+    window._fbSignOut = () => signOut(auth);
+
+    onAuthStateChanged(auth, user => {
+      window._authResolved = true;
+      if (unsubscribe) { unsubscribe(); unsubscribe = null; }
       if (user) {
-        window._fbUser = user;
-        window._userStorageKey = 'fitlog_v1_' + user.uid;
-        // Reset memory and load only this user's cached data
-        window._data = { workouts: [], movements: [], videos: [] };
-        const cached = localStorage.getItem(window._userStorageKey);
-        if (cached) { try { window._data = JSON.parse(cached); } catch(e) {} }
         showLoginScreen(false);
         updateAuthUI(user);
-        window._refreshUI && window._refreshUI();
-        // Sync from Firestore (authoritative source)
-        const snap = await getDoc(doc(db, "users", user.uid));
-        if (snap.exists()) {
-          const cloud = snap.data().fitlog;
-          if (cloud) { window._data = cloud; window._saveLocal(); }
-        }
-        if (unsubscribe) unsubscribe();
+        window._onLogin(user);
+        // Escucha cambios hechos desde otros dispositivos y los MEZCLA (no reemplaza).
         unsubscribe = onSnapshot(doc(db, "users", user.uid), snap => {
-          if (!window._fbUser) return;
-          if (snap.exists() && snap.data().fitlog) {
-            window._data = snap.data().fitlog;
-            window._saveLocal();
-            window._refreshUI();
-          }
+          if (!window._fbUser || window._fbUser.uid !== user.uid) return;
+          if (snap.metadata.hasPendingWrites) return;
+          window._onCloudData(snap.exists() ? snap.data().fitlog : null);
+        }, err => {
+          console.warn('Firestore listener error:', err);
+          window._onSyncError && window._onSyncError(err);
         });
-        window._refreshUI();
       } else {
-        if (unsubscribe) { unsubscribe(); unsubscribe = null; }
-        // Wipe this user's localStorage cache before clearing session
-        if (window._userStorageKey) localStorage.removeItem(window._userStorageKey);
-        window._fbUser = null;
-        window._userStorageKey = null;
-        // Clear all in-memory data so nothing leaks between sessions
-        window._data = { workouts: [], movements: [], videos: [] };
-        window._refreshUI && window._refreshUI();
+        window._onLogout();
         showLoginScreen(true);
         updateAuthUI(null);
       }
     });
+
+    getRedirectResult(auth).catch(e => showAuthError(getFirebaseError(e.code)));
   }
 
   function showLoginScreen(show) {
@@ -91,6 +101,8 @@
       'auth/too-many-requests':       'Demasiados intentos. Espera un momento e inténtalo de nuevo.',
       'auth/network-request-failed':  'Error de conexión. Verifica tu internet.',
       'auth/popup-closed-by-user':    'Inicio de sesión cancelado.',
+      'auth/popup-blocked':           'El navegador bloqueó la ventana de Google. Inténtalo de nuevo.',
+      'auth/unauthorized-domain':     'Este dominio no está autorizado en Firebase para iniciar sesión.',
       'auth/cancelled-popup-request': '',
     };
     return msgs[code] || 'Error al iniciar sesión. Inténtalo de nuevo.';
@@ -110,7 +122,7 @@
     if (!btn) return;
     if (user) {
       btn.textContent = 'Cerrar sesión';
-      btn.onclick = () => signOut(auth);
+      btn.onclick = () => window.requestSignOut();
       info.textContent = user.displayName || user.email;
       info.style.display = 'inline';
     } else {
@@ -150,17 +162,22 @@
     }
   };
 
+  // En el iPhone con la app instalada las ventanas emergentes no funcionan:
+  // ahí se usa redirección. En los demás casos se intenta la ventana y, si falla, redirección.
   window.authGoogle = async function() {
     document.getElementById('loginError').classList.remove('show');
-    try { await signInWithPopup(auth, new GoogleAuthProvider()); }
-    catch(e) { showAuthError(getFirebaseError(e.code)); }
-  };
-
-  window._saveCloud = async (data) => {
-    if (!CONFIGURED || !window._fbUser) return;
+    const provider = new GoogleAuthProvider();
+    const standalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+    const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
     try {
-      await setDoc(doc(db, "users", window._fbUser.uid), { fitlog: data }, { merge: true });
-    } catch(e) { console.warn('Cloud save error:', e); }
+      if (standalone && isIOS) { await signInWithRedirect(auth, provider); return; }
+      await signInWithPopup(auth, provider);
+    } catch(e) {
+      if (['auth/popup-blocked', 'auth/operation-not-supported-in-this-environment'].includes(e.code)) {
+        try { await signInWithRedirect(auth, provider); return; } catch(e2) { e = e2; }
+      }
+      showAuthError(getFirebaseError(e.code));
+    }
   };
 
   window._isConfigured = CONFIGURED;
@@ -172,7 +189,8 @@
     } else {
       const authSection = document.getElementById('authSection');
       if (authSection) authSection.style.display = 'flex';
-      showLoginScreen(true);
+      // Solo muestra el login si Firebase todavía no confirmó una sesión.
+      if (!window._authResolved) showLoginScreen(true);
     }
   });
 </script>
@@ -188,7 +206,7 @@
   --glow:    #39FF14;
   --magenta: #FF00FF;
   --white:   #ffffff;
-  --muted:   rgba(255,255,255,.45);
+  --muted:   rgba(255,255,255,.62);
   --border:  rgba(57,255,20,.2);
   --danger:  #FF4444;
   --success: #39FF14;
@@ -277,6 +295,9 @@ header > * { position: relative; z-index: 1; }
 #syncStatus.synced  { color: var(--success); border-color: rgba(57,255,20,.4); background: rgba(57,255,20,.08); }
 #syncStatus.saving  { color: #ffaa00; border-color: rgba(255,165,0,.4); background: rgba(255,165,0,.08); }
 #syncStatus.local   { color: var(--muted); border-color: var(--border); background: transparent; }
+#syncStatus.offline { color: #ffaa00; border-color: rgba(255,165,0,.4); background: rgba(255,165,0,.08); }
+#syncStatus.error   { color: var(--danger); border-color: rgba(255,68,68,.5); background: rgba(255,68,68,.08); }
+#streakDisplay:empty { display: none; }
 
 /* ── NAV ── */
 nav {
@@ -601,7 +622,7 @@ select option { background: #0f0f0f; }
 #mobileNav button.active { color: var(--accent); }
 #mobileNav button.active .mobile-nav-icon { filter: drop-shadow(0 0 5px rgba(57,255,20,.8)); }
 .mobile-nav-icon { font-size: 1.15rem; line-height: 1.2; display: block; }
-.mobile-nav-label { font-size: .5rem; font-weight: 700; letter-spacing: .09em; text-transform: uppercase; display: block; line-height: 1; }
+.mobile-nav-label { font-size: .5rem; font-weight: 700; letter-spacing: .02em; text-transform: uppercase; display: block; line-height: 1; }
 
 /* ═══════════════════════════════════════════════
    MOBILE RESPONSIVE — max-width: 640px
@@ -620,6 +641,8 @@ select option { background: #0f0f0f; }
   #authSection { gap: 5px; }
   #authInfo { display: none !important; }
   #syncStatus { display: none; }
+  header:has(#syncStatus.offline) #streakDisplay, header:has(#syncStatus.error) #streakDisplay { display: none; }
+  #syncStatus.offline, #syncStatus.error { display: inline-block; font-size: .55rem; padding: 2px 7px; letter-spacing: .04em; max-width: 120px; white-space: normal; line-height: 1.2; text-align: center; }
   #authBtn { font-size: .58rem; padding: 5px 9px; letter-spacing: .04em; white-space: nowrap; }
   #setupBanner { padding: 7px 10px; gap: 7px; }
   #setupBanner p { font-size: .68rem; }
@@ -803,7 +826,7 @@ select option { background: #0f0f0f; }
 </div>
 
 <header>
-  <span class="logo"><img src="https://animalmove.mx/cdn/shop/files/Animal_Move_Logo_White.svg?v=1732128615" alt="Animal Move"></span>
+  <span class="logo"><img src="/icons/wordmark-white.png" alt="Animal Move" width="128" height="44"></span>
   <span id="streakDisplay"></span>
   <div id="unitToggle">
     <button id="btnKg" class="active" onclick="setUnit('kg')">KG</button>
@@ -947,7 +970,7 @@ select option { background: #0f0f0f; }
 <nav id="mobileNav">
   <button data-tab="dashboard" class="active" onclick="showTab('dashboard',this)">
     <span class="mobile-nav-icon">📊</span>
-    <span class="mobile-nav-label">Dashboard</span>
+    <span class="mobile-nav-label">Inicio</span>
   </button>
   <button data-tab="rutinas" onclick="showTab('rutinas',this)">
     <span class="mobile-nav-icon">📋</span>
@@ -955,7 +978,7 @@ select option { background: #0f0f0f; }
   </button>
   <button data-tab="animalflow" onclick="showTab('animalflow',this)">
     <span class="mobile-nav-icon">🐾</span>
-    <span class="mobile-nav-label">Movimientos</span>
+    <span class="mobile-nav-label">Movim.</span>
   </button>
   <button data-tab="progreso" onclick="showTab('progreso',this)">
     <span class="mobile-nav-icon">📈</span>
@@ -1096,46 +1119,231 @@ function toDisplayVal(kgVal) {
 }
 
 // ── DATA ─────────────────────────────────────────────
-window._data = { workouts: [], movements: [], videos: [] };
+// Cada elemento (rutina, movimiento, video) lleva updatedAt. Los borrados se anotan en
+// "deleted" para que otro dispositivo no los regrese. Así los datos de varios dispositivos
+// se MEZCLAN en lugar de pisarse.
+const TOMBSTONE_TTL = 180 * 86400000; // los borrados se recuerdan 180 días
+const CLOUD_LIMIT_BYTES = 1048576;    // límite de un documento de Firestore (1 MB)
+
+function emptyData() { return { workouts: [], movements: [], videos: [], workoutOrder: [], workoutOrderAt: 0, deleted: {} }; }
+
+function normalizeData(d) {
+  d = (d && typeof d === 'object') ? d : {};
+  const arr = v => Array.isArray(v) ? v.filter(x => x && typeof x === 'object' && x.id) : [];
+  return {
+    workouts: arr(d.workouts), movements: arr(d.movements), videos: arr(d.videos),
+    workoutOrder: Array.isArray(d.workoutOrder) ? d.workoutOrder.filter(Boolean) : [],
+    workoutOrderAt: +d.workoutOrderAt || 0,
+    deleted: (d.deleted && typeof d.deleted === 'object' && !Array.isArray(d.deleted)) ? d.deleted : {}
+  };
+}
+
+function mergeData(a, b) {
+  a = normalizeData(a);
+  if (!b) return a;
+  b = normalizeData(b);
+  const cutoff = Date.now() - TOMBSTONE_TTL;
+  const deleted = {};
+  for (const src of [a.deleted, b.deleted]) {
+    for (const [id, ts] of Object.entries(src)) {
+      if (+ts > cutoff && (!deleted[id] || +ts > deleted[id])) deleted[id] = +ts;
+    }
+  }
+  const mergeList = (x, y) => {
+    const map = new Map();
+    for (const it of [...x, ...y]) {
+      const cur = map.get(it.id);
+      if (!cur || (it.updatedAt || 0) > (cur.updatedAt || 0)) map.set(it.id, it);
+    }
+    return [...map.values()].filter(it => !(deleted[it.id] && deleted[it.id] >= (it.updatedAt || 0)));
+  };
+  const useB = b.workoutOrderAt > a.workoutOrderAt;
+  return {
+    workouts: mergeList(a.workouts, b.workouts),
+    movements: mergeList(a.movements, b.movements),
+    videos: mergeList(a.videos, b.videos),
+    workoutOrder: (useB ? b.workoutOrder : a.workoutOrder).filter(id => !deleted[id]),
+    workoutOrderAt: Math.max(a.workoutOrderAt, b.workoutOrderAt),
+    deleted
+  };
+}
+window._mergeData = mergeData;
+
+// Huella para saber si dos copias tienen exactamente el mismo contenido.
+function dataSignature(d) {
+  d = normalizeData(d);
+  const list = xs => xs.map(x => x.id + ':' + (x.updatedAt || 0)).sort().join(',');
+  return [list(d.workouts), list(d.movements), list(d.videos), d.workoutOrderAt, d.workoutOrder.join(','),
+          Object.keys(d.deleted).sort().join(',')].join('|');
+}
+
+function touch(item) { item.updatedAt = Date.now(); return item; }
+function markDeleted(id) { window._data.deleted = window._data.deleted || {}; window._data.deleted[id] = Date.now(); }
+function setWorkoutOrder(order) { window._data.workoutOrder = order; window._data.workoutOrderAt = Date.now(); }
+
+window._data = emptyData();
+
+function readCache(key) {
+  try { return normalizeData(JSON.parse(localStorage.getItem(key) || 'null')); }
+  catch (e) { console.warn('Caché dañada, se ignora:', e); return emptyData(); }
+}
 
 window._saveLocal = function() {
   const key = window._userStorageKey || 'fitlog_v1';
-  localStorage.setItem(key, JSON.stringify(window._data));
+  try { localStorage.setItem(key, JSON.stringify(window._data)); }
+  catch (e) { console.warn('No se pudo guardar en el dispositivo:', e); showToast('⚠ No hay espacio en este dispositivo'); }
 };
 
-function loadData() {
-  const key = window._userStorageKey || 'fitlog_v1';
-  const s = localStorage.getItem(key);
-  if (s) window._data = JSON.parse(s);
+function loadData() { window._data = readCache(window._userStorageKey || 'fitlog_v1'); }
+
+// ── SYNC ─────────────────────────────────────────────
+let _syncTimer = null, _retryTimer = null, _syncing = false, _changeSeq = 0, _retryDelay = 5000, _syncState = 'local', _sizeWarned = false;
+
+function pendingKey() { return window._fbUser ? 'fitlog_pending_' + window._fbUser.uid : null; }
+function isPending() { const k = pendingKey(); return !!(k && localStorage.getItem(k)); }
+function markPending(on) {
+  const k = pendingKey(); if (!k) return;
+  if (on) localStorage.setItem(k, '1'); else localStorage.removeItem(k);
 }
 
-let saveTimer;
-function saveData() {
+function saveData(delay = 800) {
+  _changeSeq++;
   window._saveLocal();
-  setSyncStatus('saving');
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(async () => {
-    if (window._saveCloud) { await window._saveCloud(window._data); setSyncStatus('synced'); }
-    else setSyncStatus('local');
-  }, 800);
+  if (!window._fbUser) { setSyncStatus('local'); return; }
+  markPending(true);
+  scheduleSync(delay);
 }
+
+function scheduleSync(delay) {
+  if (!window._fbUser) return;
+  clearTimeout(_syncTimer);
+  if (!navigator.onLine) { setSyncStatus('offline'); return; }
+  setSyncStatus('saving');
+  _syncTimer = setTimeout(syncNow, delay);
+}
+
+async function syncNow() {
+  if (!window._fbUser || !window._cloudPush) return false;
+  if (!navigator.onLine) { setSyncStatus('offline'); return false; }
+  if (_syncing) { scheduleSync(1000); return false; }
+  _syncing = true;
+  clearTimeout(_retryTimer);
+  const seq = _changeSeq, uid = window._fbUser.uid, before = dataSignature(window._data);
+  setSyncStatus('saving');
+  try {
+    const merged = await window._cloudPush(window._data);
+    if (!window._fbUser || window._fbUser.uid !== uid) return false;
+    window._data = mergeData(window._data, merged);
+    window._saveLocal();
+    if (dataSignature(window._data) !== before) window._refreshUI();
+    _retryDelay = 5000;
+    if (seq === _changeSeq) { markPending(false); setSyncStatus('synced'); }
+    else scheduleSync(800);
+    checkCloudSize();
+    return true;
+  } catch (e) {
+    console.warn('Error al subir a la nube:', e);
+    setSyncStatus(navigator.onLine ? 'error' : 'offline');
+    if (navigator.onLine) {
+      _retryTimer = setTimeout(syncNow, _retryDelay);
+      _retryDelay = Math.min(_retryDelay * 2, 60000);
+    }
+    return false;
+  } finally {
+    _syncing = false;
+  }
+}
+
+function checkCloudSize() {
+  const bytes = new Blob([JSON.stringify(window._data)]).size;
+  if (bytes > CLOUD_LIMIT_BYTES * 0.8 && !_sizeWarned) {
+    _sizeWarned = true;
+    showToast('⚠ Tu espacio en la nube está casi lleno. Exporta un respaldo.');
+  }
+  return bytes;
+}
+
+// Llamado por Firebase al iniciar sesión
+window._onLogin = function(user) {
+  window._fbUser = user;
+  window._userStorageKey = 'fitlog_v1_' + user.uid;
+  window._data = readCache(window._userStorageKey);
+  window._refreshUI();
+  setSyncStatus(isPending() ? (navigator.onLine ? 'saving' : 'offline') : 'synced');
+  if (isPending()) scheduleSync(0);
+};
+
+// Llamado cuando la nube cambia (desde este u otro dispositivo)
+window._onCloudData = function(cloud) {
+  const before = dataSignature(window._data);
+  window._data = mergeData(window._data, cloud);
+  window._saveLocal();
+  if (dataSignature(window._data) !== before) window._refreshUI();
+  if (dataSignature(window._data) !== dataSignature(cloud)) {
+    // Este dispositivo tiene algo que la nube aún no tiene: se sube.
+    markPending(true);
+    scheduleSync(500);
+  } else if (!isPending() && !_syncing) {
+    setSyncStatus('synced');
+  }
+};
+
+window._onSyncError = function() { setSyncStatus(navigator.onLine ? 'error' : 'offline'); };
+
+window._onLogout = function() {
+  clearTimeout(_syncTimer); clearTimeout(_retryTimer);
+  if (window._userStorageKey) localStorage.removeItem(window._userStorageKey);
+  const pk = pendingKey(); if (pk) localStorage.removeItem(pk);
+  localStorage.removeItem(draftKey());
+  window._fbUser = null;
+  window._userStorageKey = null;
+  window._data = emptyData();
+  window._refreshUI();
+  setSyncStatus('local');
+};
+
+// Antes de cerrar sesión se intenta subir lo pendiente para no perder nada.
+window.requestSignOut = async function() {
+  if (isPending()) {
+    showToast('Subiendo cambios pendientes...');
+    await syncNow();
+  }
+  if (isPending() && !confirm('Hay cambios que todavía NO se han subido a la nube (¿sin internet?).\nSi cierras sesión ahora se perderán.\n\n¿Cerrar sesión de todos modos?')) return;
+  window._fbSignOut && window._fbSignOut();
+};
+
+window.addEventListener('online', () => { if (isPending()) scheduleSync(300); else if (window._fbUser) setSyncStatus('synced'); });
+window.addEventListener('offline', () => { if (window._fbUser) setSyncStatus(isPending() ? 'offline' : 'synced'); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && isPending() && navigator.onLine) syncNow();
+});
+window.addEventListener('beforeunload', e => {
+  if (isPending()) { e.preventDefault(); e.returnValue = ''; }
+});
 
 function setSyncStatus(state) {
+  _syncState = state;
   const el = document.getElementById('syncStatus');
   if (!el) return;
   el.className = state;
-  const labels = { synced: '☁ sincronizado', saving: '↑ guardando...', local: '⬡ local' };
-  el.textContent = labels[state] || '';
+  const labels = {
+    synced: '☁ sincronizado', saving: '↑ guardando...', local: '⬡ local',
+    offline: '⚠ sin internet · pendiente', error: '⚠ no se pudo subir · reintentando'
+  };
+  const short = { offline: '⚠ pendiente', error: '⚠ reintentando' };
+  el.textContent = (window.innerWidth < 640 && short[state]) || labels[state] || '';
+  el.title = labels[state] || '';
   const dot = document.getElementById('cloudDot');
   const lbl = document.getElementById('cloudStatusLabel');
   if (dot && lbl) {
-    if (state === 'synced') {
-      dot.className = 'dot online';
-      lbl.textContent = 'Datos sincronizados en la nube ✓';
-      lbl.style.color = 'var(--success)';
-    } else if (state === 'saving') {
-      lbl.textContent = 'Guardando en la nube...';
-    }
+    const info = {
+      synced:  ['dot online',  'Datos sincronizados en la nube ✓', 'var(--success)'],
+      saving:  ['dot offline', 'Guardando en la nube...', '#ffaa00'],
+      offline: ['dot offline', 'Sin internet: los cambios se subirán al reconectar', '#ffaa00'],
+      error:   ['dot offline', 'No se pudo subir a la nube. Reintentando...', 'var(--danger)'],
+      local:   ['dot offline', 'Sin conexión a la nube', 'var(--muted)']
+    }[state];
+    if (info) { dot.className = info[0]; lbl.textContent = info[1]; lbl.style.color = info[2]; }
   }
 }
 
@@ -1146,9 +1354,27 @@ window._refreshUI = function() {
   if (active?.id === 'tab-animalflow') renderMovements();
   if (active?.id === 'tab-progreso') renderProgress();
   if (active?.id === 'tab-videos') renderVideos();
+  if (active?.id === 'tab-exportar') renderStorageStats();
 };
 
-function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2); }
+function uid() {
+  if (window.crypto?.randomUUID) return crypto.randomUUID().replace(/-/g, '').slice(0, 20);
+  return Date.now().toString(36) + Math.random().toString(36).slice(2);
+}
+
+// Fecha de HOY en la hora local del teléfono (no en hora de Londres/UTC).
+function todayStr(d = new Date()) {
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+
+// Evita que textos con < > " rompan la pantalla.
+function esc(v) {
+  return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function safeUrl(u) {
+  try { const x = new URL(String(u || '').trim()); return /^https?:$/.test(x.protocol) ? x.href : ''; }
+  catch { return ''; }
+}
 
 // ── AUTOSAVE ──────────────────────────────────────────
 let _autoTimer, _draftWorkoutId = null, _draftMovementId = null, _draftVideoId = null;
@@ -1160,13 +1386,29 @@ function showAutoInd() {
   el._t = setTimeout(() => el.classList.remove('show'), 2000);
 }
 
+const AUTO_MODALS = { workout: 'workoutModal', movement: 'movementModal', video: 'videoModal' };
+let _autoType = null;
+
+function runAutoSave(type) {
+  _autoTimer = null; _autoType = null;
+  // Solo autoguarda si la ventana sigue abierta (evita rutinas duplicadas después de "Guardar").
+  if (!document.getElementById(AUTO_MODALS[type])?.classList.contains('open')) return;
+  if (type === 'workout') _autoWorkout();
+  else if (type === 'movement') _autoMovement();
+  else if (type === 'video') _autoVideo();
+}
+
 function scheduleAutoSave(type) {
   clearTimeout(_autoTimer);
-  _autoTimer = setTimeout(() => {
-    if (type === 'workout') _autoWorkout();
-    else if (type === 'movement') _autoMovement();
-    else if (type === 'video') _autoVideo();
-  }, 1000);
+  _autoType = type;
+  _autoTimer = setTimeout(() => runAutoSave(type), 1000);
+}
+
+function cancelAutoSave() { clearTimeout(_autoTimer); _autoTimer = null; _autoType = null; }
+
+// Si se cierra la ventana antes del segundo de espera, guarda lo último que se escribió.
+function flushAutoSave(modalId) {
+  if (_autoTimer && AUTO_MODALS[_autoType] === modalId) { clearTimeout(_autoTimer); runAutoSave(_autoType); }
 }
 
 function collectExercises() {
@@ -1189,60 +1431,69 @@ function collectExercises() {
   return exercises;
 }
 
-function _autoWorkout() {
-  const date = document.getElementById('wDate').value;
-  if (!date) return;
-  const id = editingWorkoutId || (_draftWorkoutId = _draftWorkoutId || uid());
-  const workout = {
-    id, date,
+function buildWorkout(id) {
+  const prev = window._data.workouts.find(w => w.id === id);
+  return touch({
+    id,
+    date: document.getElementById('wDate').value,
     type: document.getElementById('wType').value,
     name: document.getElementById('wName').value.trim(),
     notes: document.getElementById('wNotes').value.trim(),
     exercises: collectExercises(),
-    createdAt: new Date().toISOString()
-  };
-  const idx = window._data.workouts.findIndex(w => w.id === id);
-  if (idx >= 0) window._data.workouts[idx] = workout;
-  else { window._data.workouts.push(workout); editingWorkoutId = id; }
-  window._saveLocal();
+    createdAt: prev?.createdAt || new Date().toISOString()
+  });
+}
+
+function upsert(list, item) {
+  const idx = list.findIndex(x => x.id === item.id);
+  if (idx >= 0) list[idx] = item; else list.push(item);
+  return idx < 0;
+}
+
+function _autoWorkout() {
+  const date = document.getElementById('wDate').value;
+  if (!date) return;
+  const id = editingWorkoutId || (_draftWorkoutId = _draftWorkoutId || uid());
+  if (upsert(window._data.workouts, buildWorkout(id))) editingWorkoutId = id;
+  saveData(2000);
   showAutoInd();
-  setSyncStatus('saving');
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(async () => {
-    if (window._saveCloud) { await window._saveCloud(window._data); setSyncStatus('synced'); }
-    else setSyncStatus('local');
-  }, 2000);
   renderDashboard();
   _saveDraftWorkout();
 }
 
-function _autoMovement() {
-  const name = document.getElementById('mName').value.trim();
-  if (!name) return;
-  const id = editingMovementId || (_draftMovementId = _draftMovementId || uid());
-  const m = {
-    id, name,
+function buildMovement(id) {
+  return touch({
+    id,
+    name: document.getElementById('mName').value.trim(),
     category: document.getElementById('mCategory').value,
     description: document.getElementById('mDescription').value.trim(),
     videoUrl: document.getElementById('mVideoUrl').value.trim()
-  };
-  const idx = window._data.movements.findIndex(x => x.id === id);
-  if (idx >= 0) window._data.movements[idx] = m;
-  else { window._data.movements.push(m); editingMovementId = id; }
-  window._saveLocal();
+  });
+}
+
+function _autoMovement() {
+  if (!document.getElementById('mName').value.trim()) return;
+  const id = editingMovementId || (_draftMovementId = _draftMovementId || uid());
+  if (upsert(window._data.movements, buildMovement(id))) editingMovementId = id;
+  saveData(2000);
   showAutoInd();
 }
 
+function buildVideo(id) {
+  return touch({
+    id,
+    title: document.getElementById('vTitle').value.trim(),
+    date: document.getElementById('vDate').value || todayStr(),
+    url: document.getElementById('vUrl').value.trim(),
+    notes: document.getElementById('vNotes').value.trim()
+  });
+}
+
 function _autoVideo() {
-  const title = document.getElementById('vTitle').value.trim();
-  const url = document.getElementById('vUrl').value.trim();
-  if (!title || !url) return;
+  if (!document.getElementById('vTitle').value.trim() || !document.getElementById('vUrl').value.trim()) return;
   const id = _draftVideoId = _draftVideoId || uid();
-  const v = { id, title, date: document.getElementById('vDate').value, url, notes: document.getElementById('vNotes').value.trim() };
-  const idx = window._data.videos.findIndex(x => x.id === id);
-  if (idx >= 0) window._data.videos[idx] = v;
-  else window._data.videos.push(v);
-  window._saveLocal();
+  upsert(window._data.videos, buildVideo(id));
+  saveData(2000);
   showAutoInd();
 }
 
@@ -1262,7 +1513,7 @@ window.addEventListener('DOMContentLoaded', () => {
     document.getElementById('rutinasList'),
     '.workout-item',
     newOrder => {
-      window._data.workoutOrder = newOrder.filter(Boolean);
+      setWorkoutOrder(newOrder.filter(Boolean));
       saveData();
       showToast('Orden guardado ✓');
     }
@@ -1298,16 +1549,16 @@ function showTab(name, btn) {
 }
 
 // ── MODALS ────────────────────────────────────────────
-function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+function closeModal(id) { flushAutoSave(id); document.getElementById(id).classList.remove('open'); }
 document.querySelectorAll('.modal-overlay').forEach(m => {
   m.addEventListener('click', e => {
     if (e.target !== m) return;
     if (m.id === 'workoutModal') { closeWorkoutModalAccidental(); }
-    else m.classList.remove('open');
+    else closeModal(m.id);
   });
 });
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') document.querySelectorAll('.modal-overlay.open').forEach(m => m.classList.remove('open'));
+  if (e.key === 'Escape') document.querySelectorAll('.modal-overlay.open').forEach(m => m.id === 'workoutModal' ? closeWorkoutModalAccidental() : closeModal(m.id));
 });
 
 // ── UTILS ─────────────────────────────────────────────
@@ -1338,7 +1589,7 @@ function getWeekKey(date) {
 }
 
 function ytEmbed(url) {
-  const m = url.match(/(?:v=|youtu\.be\/|embed\/)([^&?/]+)/);
+  const m = String(url || '').match(/(?:v=|youtu\.be\/|embed\/|shorts\/|live\/)([\w-]{11})/);
   return m ? 'https://www.youtube.com/embed/' + m[1] : null;
 }
 
@@ -1368,23 +1619,23 @@ function workoutSummaryHTML(w) {
   return `<div style="display:flex;justify-content:space-between;align-items:start;flex-wrap:wrap;gap:8px">
     <div>
       <div class="wi-date">${formatDate(w.date)}</div>
-      <div style="font-family:'Bebas Neue',sans-serif;font-size:1.4rem;letter-spacing:.06em;text-transform:uppercase;margin:4px 0">${w.name || typeLabel(w.type)}</div>
-      <span class="tag ${w.type}">${typeLabel(w.type)}</span>
+      <div style="font-family:'Bebas Neue',sans-serif;font-size:1.4rem;letter-spacing:.06em;text-transform:uppercase;margin:4px 0">${esc(w.name || typeLabel(w.type))}</div>
+      <span class="tag ${esc(w.type)}">${esc(typeLabel(w.type))}</span>
     </div>
     <div style="text-align:right"><div style="font-family:'Bebas Neue',sans-serif;font-size:2rem;color:var(--glow)">${n}</div><div style="font-size:.7rem;color:var(--muted);letter-spacing:.12em;text-transform:uppercase">ejercicio${n !== 1 ? 's' : ''}</div></div>
-  </div>${w.notes ? `<p style="margin-top:12px;font-size:.82rem;color:var(--muted);font-style:italic">"${w.notes}"</p>` : ''}`;
+  </div>${w.notes ? `<p style="margin-top:12px;font-size:.82rem;color:var(--muted);font-style:italic">"${esc(w.notes)}"</p>` : ''}`;
 }
 
 function workoutItemHTML(w, draggable = false) {
-  const names = (w.exercises || []).slice(0, 3).map(e => e.name).join(' · ');
+  const names = esc((w.exercises || []).slice(0, 3).map(e => e.name).join(' · '));
   const cls = 'workout-item' + (draggable ? ' sortable-item' : '');
   const handle = draggable ? `<span class="drag-handle" title="Mantener para reordenar" onclick="event.stopPropagation()">⠿</span>` : '';
   return `<div class="${cls}" data-id="${w.id}" onclick="openWorkoutDetail('${w.id}')">
     ${handle}
     <div class="wi-date">${formatDate(w.date)}</div>
-    <div class="wi-title">${w.name || typeLabel(w.type)}</div>
+    <div class="wi-title">${esc(w.name || typeLabel(w.type))}</div>
     ${names ? `<div class="wi-ex">${names}${(w.exercises || []).length > 3 ? ' ...' : ''}</div>` : ''}
-    <div class="tags"><span class="tag ${w.type}">${typeLabel(w.type)}</span></div>
+    <div class="tags"><span class="tag ${esc(w.type)}">${esc(typeLabel(w.type))}</span></div>
   </div>`;
 }
 
@@ -1392,12 +1643,13 @@ function workoutItemHTML(w, draggable = false) {
 let editingWorkoutId = null, exCount = 0, _originalEditingId = null;
 
 // ── Draft recovery (new workouts only) ──────────────────
-const _WORKOUT_DRAFT_KEY = 'fitlog_draft_new_workout';
+// El borrador se guarda por usuario para que no se vea en otra cuenta del mismo teléfono.
+function draftKey() { return 'fitlog_draft_new_workout_' + (window._fbUser?.uid || 'local'); }
 
 function _saveDraftWorkout() {
   if (_originalEditingId) return;
   try {
-    localStorage.setItem(_WORKOUT_DRAFT_KEY, JSON.stringify({
+    localStorage.setItem(draftKey(), JSON.stringify({
       date: document.getElementById('wDate').value,
       type: document.getElementById('wType').value,
       name: document.getElementById('wName').value,
@@ -1408,10 +1660,10 @@ function _saveDraftWorkout() {
   } catch {}
 }
 
-function _clearDraftWorkout() { localStorage.removeItem(_WORKOUT_DRAFT_KEY); }
+function _clearDraftWorkout() { localStorage.removeItem(draftKey()); }
 
 function _getDraftWorkout() {
-  try { return JSON.parse(localStorage.getItem(_WORKOUT_DRAFT_KEY)); } catch { return null; }
+  try { return JSON.parse(localStorage.getItem(draftKey())); } catch { return null; }
 }
 
 function _hasDraftContent(d) {
@@ -1435,7 +1687,7 @@ function recoverWorkoutDraft() {
   if (!draft) return;
   document.getElementById('exercisesContainer').innerHTML = '';
   exCount = 0;
-  document.getElementById('wDate').value = draft.date || new Date().toISOString().split('T')[0];
+  document.getElementById('wDate').value = draft.date || todayStr();
   document.getElementById('wType').value = draft.type || 'gym';
   document.getElementById('wName').value = draft.name || '';
   document.getElementById('wNotes').value = draft.notes || '';
@@ -1452,11 +1704,13 @@ function discardWorkoutDraft() {
 }
 
 function closeWorkoutModalAccidental() {
+  flushAutoSave('workoutModal');
   _saveDraftWorkout();
   closeModal('workoutModal');
 }
 
 function cancelWorkoutModal() {
+  cancelAutoSave();
   _clearDraftWorkout();
   closeModal('workoutModal');
 }
@@ -1466,7 +1720,7 @@ function openWorkoutModal(id = null) {
   _originalEditingId = id;
   exCount = 0;
   _draftWorkoutId = null;
-  clearTimeout(_autoTimer);
+  cancelAutoSave();
   hideDraftRecoveryBanner();
   document.getElementById('exercisesContainer').innerHTML = '';
   document.getElementById('workoutModalTitle').textContent = id ? 'Editar Rutina' : 'Nueva Rutina';
@@ -1478,7 +1732,7 @@ function openWorkoutModal(id = null) {
     document.getElementById('wNotes').value = w.notes || '';
     (w.exercises || []).forEach(ex => addExercise(ex));
   } else {
-    document.getElementById('wDate').value = new Date().toISOString().split('T')[0];
+    document.getElementById('wDate').value = todayStr();
     document.getElementById('wType').value = 'gym';
     document.getElementById('wName').value = '';
     document.getElementById('wNotes').value = '';
@@ -1500,7 +1754,7 @@ function addExercise(ex = null) {
     <h4>
       <span class="drag-handle" title="Mantener para reordenar" onclick="event.stopPropagation()">⠿</span>
       <input type="text" id="exName_${idx}" placeholder="Nombre del ejercicio / movimiento"
-        value="${ex ? ex.name.replace(/"/g, '&quot;') : ''}"
+        value="${ex ? esc(ex.name) : ''}"
         style="background:transparent;border:none;border-bottom:1px solid var(--border);border-radius:0;padding:2px 0;font-size:.9rem;font-weight:700;color:var(--white);flex:1;font-family:'Montserrat',sans-serif">
       <div class="ex-unit-toggle">
         <button class="${unit === 'kg' ? 'active' : ''}" onclick="setExUnit(${idx},'kg',this)">KG</button>
@@ -1516,7 +1770,7 @@ function addExercise(ex = null) {
     </div>
     <button class="btn btn-secondary btn-sm" style="margin-top:8px" onclick="addSet(${idx})">+ Serie</button>`;
   document.getElementById('exercisesContainer').appendChild(div);
-  (ex ? ex.sets : [{}]).forEach(s => addSet(idx, s));
+  (ex ? (ex.sets || []) : [{}]).forEach(s => addSet(idx, s));
 }
 
 function addSet(exIdx, s = {}) {
@@ -1533,7 +1787,7 @@ function addSet(exIdx, s = {}) {
   div.innerHTML = `<span>${n}</span>
     <input type="number" min="0" placeholder="0" value="${s.reps || ''}">
     <input type="number" min="0" step="0.5" placeholder="0" value="${displayW}">
-    <input type="text" placeholder="nota..." value="${s.notes || ''}">
+    <input type="text" placeholder="nota..." value="${esc(s.notes)}">
     <button class="btn btn-danger btn-sm" onclick="this.parentElement.remove();renumberSets(${exIdx});scheduleAutoSave('workout')">✕</button>`;
   c.appendChild(div);
 }
@@ -1574,23 +1828,15 @@ function saveWorkout() {
     btn.textContent = 'Guardar';
     return;
   }
-  const exercises = collectExercises();
+  cancelAutoSave();
   const id = editingWorkoutId || uid();
-  const workout = {
-    id, date,
-    type: document.getElementById('wType').value,
-    name: document.getElementById('wName').value.trim(),
-    notes: document.getElementById('wNotes').value.trim(),
-    exercises,
-    createdAt: new Date().toISOString()
-  };
-  const idx = window._data.workouts.findIndex(w => w.id === id);
-  if (idx >= 0) window._data.workouts[idx] = workout;
-  else {
-    window._data.workouts.push(workout);
-    if (window._data.workoutOrder?.length) window._data.workoutOrder.unshift(id);
+  upsert(window._data.workouts, buildWorkout(id));
+  if (window._data.workoutOrder?.length && !window._data.workoutOrder.includes(id)) {
+    setWorkoutOrder([id, ...window._data.workoutOrder]);
   }
   saveData();
+  btn.disabled = false;
+  btn.textContent = 'Guardar';
   _clearDraftWorkout();
   closeModal('workoutModal');
   renderRutinas();
@@ -1631,10 +1877,10 @@ function openWorkoutDetail(id) {
     const exUnit = ex.unit || weightUnit;
     return `
     <div class="detail-exercise">
-      <h4>${ex.name}</h4>
-      ${ex.sets.length ? `<table class="sets-table">
+      <h4>${esc(ex.name)}</h4>
+      ${(ex.sets || []).length ? `<table class="sets-table">
         <tr><th>#</th><th>Reps</th><th>Peso (${exUnit})</th><th>Notas</th></tr>
-        ${ex.sets.map((s,i) => `<tr><td>${i+1}</td><td>${s.reps || '–'}</td><td>${s.weight ? displayWeight(s.weight, exUnit) : '–'}</td><td style="color:var(--muted)">${s.notes || '–'}</td></tr>`).join('')}
+        ${(ex.sets || []).map((s,i) => `<tr><td>${i+1}</td><td>${s.reps || '–'}</td><td>${s.weight ? displayWeight(s.weight, exUnit) : '–'}</td><td style="color:var(--muted)">${esc(s.notes || '–')}</td></tr>`).join('')}
       </table>` : ''}
     </div>`;
   }).join('');
@@ -1642,16 +1888,17 @@ function openWorkoutDetail(id) {
     <div style="display:flex;justify-content:space-between;align-items:start;margin-bottom:18px">
       <div>
         <div class="wi-date">${formatDate(w.date)}</div>
-        <p class="modal-title" style="margin-bottom:6px">${w.name || typeLabel(w.type)}</p>
-        <span class="tag ${w.type}">${typeLabel(w.type)}</span>
+        <p class="modal-title" style="margin-bottom:6px">${esc(w.name || typeLabel(w.type))}</p>
+        <span class="tag ${esc(w.type)}">${esc(typeLabel(w.type))}</span>
       </div>
       <button class="btn btn-secondary btn-sm" onclick="closeModal('detailModal');openWorkoutModal('${w.id}')">✏ Editar</button>
     </div>
     ${exHTML || '<p style="color:var(--muted)">Sin ejercicios registrados.</p>'}
-    ${w.notes ? `<div style="margin-top:16px;padding:14px;background:rgba(10,10,10,.7);border:1px solid var(--border);border-radius:.8rem;font-size:.82rem;color:var(--muted);font-style:italic">"${w.notes}"</div>` : ''}`;
+    ${w.notes ? `<div style="margin-top:16px;padding:14px;background:rgba(10,10,10,.7);border:1px solid var(--border);border-radius:.8rem;font-size:.82rem;color:var(--muted);font-style:italic">"${esc(w.notes)}"</div>` : ''}`;
   document.getElementById('deleteWorkoutBtn').onclick = () => {
     if (!confirm('¿Eliminar esta rutina?')) return;
     window._data.workouts = window._data.workouts.filter(x => x.id !== id);
+    markDeleted(id);
     if (window._data.workoutOrder) window._data.workoutOrder = window._data.workoutOrder.filter(x => x !== id);
     saveData(); closeModal('detailModal'); renderRutinas(); renderDashboard(); showToast('Rutina eliminada');
   };
@@ -1671,7 +1918,7 @@ function filterCat(el) {
 function openMovementModal(id = null) {
   editingMovementId = id;
   _draftMovementId = null;
-  clearTimeout(_autoTimer);
+  cancelAutoSave();
   document.getElementById('movementModalTitle').textContent = id ? 'Editar Movimiento' : 'Nuevo Movimiento';
   if (id) {
     const m = window._data.movements.find(x => x.id === id);
@@ -1689,16 +1936,9 @@ function openMovementModal(id = null) {
 function saveMovement() {
   const name = document.getElementById('mName').value.trim();
   if (!name) { showToast('El nombre es requerido'); return; }
+  cancelAutoSave();
   const id = editingMovementId || uid();
-  const m = {
-    id, name,
-    category: document.getElementById('mCategory').value,
-    description: document.getElementById('mDescription').value.trim(),
-    videoUrl: document.getElementById('mVideoUrl').value.trim()
-  };
-  const idx = window._data.movements.findIndex(x => x.id === id);
-  if (idx >= 0) window._data.movements[idx] = m;
-  else window._data.movements.push(m);
+  upsert(window._data.movements, buildMovement(id));
   saveData(); closeModal('movementModal'); renderMovements();
   showToast(editingMovementId ? 'Movimiento actualizado ✓' : 'Movimiento guardado ✓');
   editingMovementId = null;
@@ -1708,6 +1948,7 @@ function saveMovement() {
 function deleteMovement(id) {
   if (!confirm('¿Eliminar este movimiento?')) return;
   window._data.movements = window._data.movements.filter(m => m.id !== id);
+  markDeleted(id);
   saveData(); renderMovements(); showToast('Movimiento eliminado');
 }
 
@@ -1717,10 +1958,10 @@ function renderMovements() {
   if (!ms.length) { g.innerHTML = '<div class="empty" style="grid-column:1/-1"><span class="icon">🐾</span><p>No hay movimientos en esta categoría.</p></div>'; return; }
   g.innerHTML = ms.map(m => `
     <div class="movement-card">
-      <h3>${m.name}</h3>
-      <span class="cat-badge">${m.category}</span>
-      ${m.description ? `<p>${m.description}</p>` : '<p>Sin descripción aún.</p>'}
-      ${m.videoUrl ? `<div style="margin-bottom:12px"><a href="${m.videoUrl}" target="_blank" rel="noopener" class="btn btn-secondary btn-sm">▶ Ver video</a></div>` : ''}
+      <h3>${esc(m.name)}</h3>
+      <span class="cat-badge">${esc(m.category)}</span>
+      ${m.description ? `<p>${esc(m.description)}</p>` : '<p>Sin descripción aún.</p>'}
+      ${safeUrl(m.videoUrl) ? `<div style="margin-bottom:12px"><a href="${esc(safeUrl(m.videoUrl))}" target="_blank" rel="noopener" class="btn btn-secondary btn-sm">▶ Ver video</a></div>` : ''}
       <div class="actions">
         <button class="btn btn-secondary btn-sm" onclick="openMovementModal('${m.id}')">✏ Editar</button>
         <button class="btn btn-danger btn-sm" onclick="deleteMovement('${m.id}')">✕</button>
@@ -1773,14 +2014,14 @@ function renderCalendar() {
   });
   const firstDow = new Date(calYear, calMonth, 1).getDay();
   const daysInMonth = new Date(calYear, calMonth + 1, 0).getDate();
-  const todayStr = new Date().toISOString().split('T')[0];
+  const todayS = todayStr();
   const dayNames = ['Dom','Lun','Mar','Mié','Jue','Vie','Sáb'];
   let html = dayNames.map(n => `<div class="cal-day-name">${n}</div>`).join('');
   for (let i = 0; i < firstDow; i++) html += `<div class="cal-day empty"></div>`;
   for (let d = 1; d <= daysInMonth; d++) {
     const dateStr = calYear + '-' + String(calMonth + 1).padStart(2, '0') + '-' + String(d).padStart(2, '0');
     const ws = dayMap[d];
-    const isToday = dateStr === todayStr;
+    const isToday = dateStr === todayS;
     const hasW = ws && ws.length > 0;
     const isSelected = dateStr === calSelectedDate;
     let dotsHTML = '';
@@ -1837,10 +2078,10 @@ function renderCalDetail(dateStr) {
       const exUnit = ex.unit || weightUnit;
       return `
       <div class="detail-exercise">
-        <h4>${ex.name}</h4>
-        ${ex.sets.length ? `<table class="sets-table">
+        <h4>${esc(ex.name)}</h4>
+        ${(ex.sets || []).length ? `<table class="sets-table">
           <tr><th>#</th><th>Reps</th><th>Peso (${exUnit})</th><th>Notas</th></tr>
-          ${ex.sets.map((s,i) => `<tr><td>${i+1}</td><td>${s.reps || '–'}</td><td>${s.weight ? displayWeight(s.weight, exUnit) : '–'}</td><td style="color:var(--muted)">${s.notes || '–'}</td></tr>`).join('')}
+          ${(ex.sets || []).map((s,i) => `<tr><td>${i+1}</td><td>${s.reps || '–'}</td><td>${s.weight ? displayWeight(s.weight, exUnit) : '–'}</td><td style="color:var(--muted)">${esc(s.notes || '–')}</td></tr>`).join('')}
         </table>` : ''}
       </div>`;
     }).join('');
@@ -1848,12 +2089,12 @@ function renderCalDetail(dateStr) {
     return `<div class="cal-workout-block" data-id="${w.id}">
       <div class="cal-workout-block-header">
         ${handle}
-        <div class="cal-workout-title">${w.name || typeLabel(w.type)}</div>
-        <span class="tag ${w.type}">${typeLabel(w.type)}</span>
+        <div class="cal-workout-title">${esc(w.name || typeLabel(w.type))}</div>
+        <span class="tag ${esc(w.type)}">${esc(typeLabel(w.type))}</span>
         <button class="btn btn-secondary btn-sm" style="margin-left:auto" onclick="openWorkoutDetail('${w.id}')">Ver detalle</button>
       </div>
       ${exHTML || '<p style="color:var(--muted);font-size:.82rem">Sin ejercicios registrados.</p>'}
-      ${w.notes ? `<div style="margin-top:12px;padding:10px 14px;background:rgba(5,8,20,.5);border:1px solid var(--border);border-radius:.7rem;font-size:.8rem;color:var(--muted);font-style:italic">"${w.notes}"</div>` : ''}
+      ${w.notes ? `<div style="margin-top:12px;padding:10px 14px;background:rgba(5,8,20,.5);border:1px solid var(--border);border-radius:.7rem;font-size:.8rem;color:var(--muted);font-style:italic">"${esc(w.notes)}"</div>` : ''}
     </div>`;
   }).join('');
 
@@ -1882,7 +2123,7 @@ function renderCalDetail(dateStr) {
         positions.sort((a, b) => a - b);
         // Place new order into those same positions
         newOrder.forEach((id, i) => { wo[positions[i]] = id; });
-        window._data.workoutOrder = wo;
+        setWorkoutOrder(wo);
         saveData();
         showToast('Orden guardado ✓');
       }
@@ -1894,6 +2135,7 @@ function renderWeeklyChart() {
   const weeks = {};
   window._data.workouts.forEach(w => { const k = getWeekKey(new Date(w.date + 'T00:00:00')); weeks[k] = (weeks[k] || 0) + 1; });
   const sorted = Object.keys(weeks).sort().slice(-12);
+  if (typeof Chart === 'undefined') return; // la librería de gráficas no cargó (sin internet)
   if (weeklyInst) weeklyInst.destroy();
   weeklyInst = new Chart(document.getElementById('weeklyChart').getContext('2d'), {
     type: 'bar',
@@ -1908,7 +2150,7 @@ function renderWeeklyChart() {
 function renderExerciseSelect() {
   const names = [...new Set(window._data.workouts.flatMap(w => (w.exercises || []).map(e => e.name)))].sort();
   const sel = document.getElementById('exerciseSelect');
-  sel.innerHTML = names.length ? names.map(n => `<option value="${n}">${n}</option>`).join('') : '<option>Sin datos aún</option>';
+  sel.innerHTML = names.length ? names.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('') : '<option>Sin datos aún</option>';
   renderExerciseChart();
 }
 
@@ -1918,7 +2160,7 @@ function renderExerciseChart() {
   const points = [];
   [...window._data.workouts].sort((a,b) => a.date.localeCompare(b.date)).forEach(w => {
     (w.exercises || []).forEach(ex => {
-      if (ex.name === name && ex.sets.length) {
+      if (ex.name === name && (ex.sets || []).length) {
         let val = metric === 'weight'
           ? Math.max(...ex.sets.map(s => s.weight || 0))
           : Math.max(...ex.sets.map(s => s.reps || 0));
@@ -1927,6 +2169,7 @@ function renderExerciseChart() {
       }
     });
   });
+  if (typeof Chart === 'undefined') return;
   if (exerciseInst) exerciseInst.destroy();
   exerciseInst = new Chart(document.getElementById('exerciseChart').getContext('2d'), {
     type: 'line',
@@ -1948,7 +2191,7 @@ function renderPRs() {
   const prs = {};
   [...window._data.workouts].sort((a,b) => a.date.localeCompare(b.date)).forEach(w => {
     (w.exercises || []).forEach(ex => {
-      ex.sets.forEach(s => {
+      (ex.sets || []).forEach(s => {
         if (s.weight > 0 && (!prs[ex.name] || s.weight > prs[ex.name].weight))
           prs[ex.name] = { weight: s.weight, date: w.date };
       });
@@ -1957,7 +2200,7 @@ function renderPRs() {
   const entries = Object.entries(prs).sort((a,b) => b[1].weight - a[1].weight);
   document.getElementById('prList').innerHTML = entries.length
     ? entries.map(([name, pr]) => `<div class="pr-row">
-        <div><div class="pr-name">${name}</div><div class="pr-date">${formatDate(pr.date)}</div></div>
+        <div><div class="pr-name">${esc(name)}</div><div class="pr-date">${formatDate(pr.date)}</div></div>
         <div class="pr-weight">${displayWeight(pr.weight)}</div>
       </div>`).join('')
     : '<p style="color:var(--muted);font-size:.85rem">Registra rutinas con peso para ver tus PRs.</p>';
@@ -1966,9 +2209,9 @@ function renderPRs() {
 // ── VIDEOS ────────────────────────────────────────────
 function openVideoModal() {
   ['vTitle','vUrl','vNotes'].forEach(id => document.getElementById(id).value = '');
-  document.getElementById('vDate').value = new Date().toISOString().split('T')[0];
+  document.getElementById('vDate').value = todayStr();
   _draftVideoId = null;
-  clearTimeout(_autoTimer);
+  cancelAutoSave();
   document.getElementById('videoModal').classList.add('open');
 }
 
@@ -1976,11 +2219,9 @@ function saveVideo() {
   const url = document.getElementById('vUrl').value.trim();
   const title = document.getElementById('vTitle').value.trim();
   if (!title || !url) { showToast('Título y URL son requeridos'); return; }
+  cancelAutoSave();
   const id = _draftVideoId || uid();
-  const v = { id, title, date: document.getElementById('vDate').value, url, notes: document.getElementById('vNotes').value.trim() };
-  const idx = window._data.videos.findIndex(x => x.id === id);
-  if (idx >= 0) window._data.videos[idx] = v;
-  else window._data.videos.push(v);
+  upsert(window._data.videos, buildVideo(id));
   saveData(); closeModal('videoModal'); renderVideos(); showToast('Video guardado ✓');
   _draftVideoId = null;
 }
@@ -1988,6 +2229,7 @@ function saveVideo() {
 function deleteVideo(id) {
   if (!confirm('¿Eliminar este video?')) return;
   window._data.videos = window._data.videos.filter(v => v.id !== id);
+  markDeleted(id);
   saveData(); renderVideos(); showToast('Video eliminado');
 }
 
@@ -1999,11 +2241,11 @@ function renderVideos() {
     const embed = ytEmbed(v.url);
     return `<div class="video-card">
       ${embed ? `<iframe src="${embed}" allowfullscreen loading="lazy"></iframe>`
-        : `<div style="background:rgba(10,10,10,.8);aspect-ratio:16/9;display:flex;align-items:center;justify-content:center"><a href="${v.url}" target="_blank" rel="noopener" class="btn btn-secondary">▶ Ver video</a></div>`}
+        : `<div style="background:rgba(10,10,10,.8);aspect-ratio:16/9;display:flex;align-items:center;justify-content:center"><a href="${esc(safeUrl(v.url) || '#')}" target="_blank" rel="noopener" class="btn btn-secondary">▶ Ver video</a></div>`}
       <div class="video-info">
-        <h3>${v.title}</h3>
+        <h3>${esc(v.title)}</h3>
         <div style="font-size:.72rem;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)">${formatDate(v.date)}</div>
-        ${v.notes ? `<p style="font-size:.8rem;color:var(--muted);margin-top:6px">${v.notes}</p>` : ''}
+        ${v.notes ? `<p style="font-size:.8rem;color:var(--muted);margin-top:6px">${esc(v.notes)}</p>` : ''}
         <button class="btn btn-danger btn-sm" style="margin-top:10px" onclick="deleteVideo('${v.id}')">✕ Eliminar</button>
       </div>
     </div>`;
@@ -2015,7 +2257,7 @@ function exportJSON() {
   const blob = new Blob([JSON.stringify(window._data, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = 'animalmove_backup_' + new Date().toISOString().split('T')[0] + '.json';
+  a.download = 'animalmove_backup_' + todayStr() + '.json';
   a.click();
   showToast('JSON exportado ✓');
 }
@@ -2025,14 +2267,14 @@ function exportCSV() {
   [...window._data.workouts].sort((a,b) => a.date.localeCompare(b.date)).forEach(w => {
     if (!(w.exercises || []).length) { rows.push([w.date, w.type, w.name || '', '', '', '', '', '', w.notes || '']); return; }
     w.exercises.forEach(ex => {
-      ex.sets.forEach((s,i) => rows.push([w.date, w.type, w.name || '', ex.name, i+1, s.reps || '', s.weight || '', s.notes || '', w.notes || '']));
+      (ex.sets || []).forEach((s,i) => rows.push([w.date, w.type, w.name || '', ex.name, i+1, s.reps || '', s.weight || '', s.notes || '', w.notes || '']));
     });
   });
   const csv = rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n');
   const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8;' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = 'animalmove_rutinas_' + new Date().toISOString().split('T')[0] + '.csv';
+  a.download = 'animalmove_rutinas_' + todayStr() + '.csv';
   a.click();
   showToast('CSV exportado ✓');
 }
@@ -2045,8 +2287,18 @@ function importJSON() {
     try {
       const imp = JSON.parse(e.target.result);
       if (!imp.workouts && !imp.movements && !imp.videos) throw 0;
-      window._data = { workouts: imp.workouts || [], movements: imp.movements || [], videos: imp.videos || [] };
-      saveData(); renderDashboard(); renderStorageStats(); showToast('Datos importados ✓');
+      const next = normalizeData(imp);
+      const total = next.workouts.length + next.movements.length + next.videos.length;
+      if (!confirm(`Esto REEMPLAZARÁ todos tus datos actuales por los del archivo (${total} elementos).\n\nTe recomendamos exportar un respaldo antes.\n\n¿Continuar?`)) return;
+      // Lo que no viene en el archivo se marca como borrado, y lo importado queda como lo más reciente.
+      const keep = new Set([...next.workouts, ...next.movements, ...next.videos].map(x => x.id));
+      [...window._data.workouts, ...window._data.movements, ...window._data.videos]
+        .forEach(x => { if (!keep.has(x.id)) markDeleted(x.id); });
+      const deleted = { ...normalizeData(window._data).deleted };
+      keep.forEach(id => delete deleted[id]);
+      [...next.workouts, ...next.movements, ...next.videos].forEach(touch);
+      window._data = { ...next, workoutOrderAt: Date.now(), deleted };
+      saveData(); window._refreshUI(); renderStorageStats(); showToast('Datos importados ✓');
     } catch { showToast('Archivo inválido'); }
   };
   r.readAsText(file);
@@ -2055,19 +2307,21 @@ function importJSON() {
 function renderStorageStats() {
   const sz = new Blob([localStorage.getItem(window._userStorageKey || 'fitlog_v1') || '']).size;
   const user = window._fbUser;
+  const cloudBytes = checkCloudSize();
+  const cloudPct = Math.min(100, Math.round(cloudBytes / CLOUD_LIMIT_BYTES * 100));
   document.getElementById('storageStats').innerHTML = `
     <div style="font-size:.82rem;color:var(--muted);line-height:2.2">
       Rutinas: <strong style="color:var(--white)">${window._data.workouts.length}</strong> &nbsp;·&nbsp;
       Movimientos AM: <strong style="color:var(--white)">${window._data.movements.length}</strong> &nbsp;·&nbsp;
       Videos: <strong style="color:var(--white)">${window._data.videos.length}</strong><br>
       Almacenamiento local: <strong style="color:var(--glow)">${(sz/1024).toFixed(1)} KB</strong><br>
-      ${user ? `Usuario en la nube: <strong style="color:var(--success)">${user.email}</strong>` : 'Nube: <span style="color:var(--muted)">no configurada</span>'}
+      ${user ? `Espacio usado en la nube: <strong style="color:${cloudPct > 80 ? 'var(--danger)' : 'var(--glow)'}">${cloudPct}%</strong> <span style="font-size:.72rem">(${(cloudBytes/1024).toFixed(0)} KB de 1024 KB)</span><br>
+      Usuario en la nube: <strong style="color:var(--success)">${esc(user.email || user.displayName || '')}</strong>` : 'Nube: <span style="color:var(--muted)">sin sesión</span>'}
     </div>`;
-  if (user) {
-    document.getElementById('cloudDot').className = 'dot online';
-    document.getElementById('cloudStatusLabel').textContent = 'Sincronizado con Firebase ✓';
-    document.getElementById('cloudStatusLabel').style.color = 'var(--success)';
-  }
+  document.getElementById('cloudStatusText').innerHTML = user
+    ? '<p>Tus datos se guardan en este dispositivo y se suben a tu cuenta automáticamente. Si no hay internet, se suben solos al reconectar.</p>'
+    : '<p>Inicia sesión para guardar tus datos en la nube.</p>';
+  setSyncStatus(_syncState);
 }
 
 // ── DRAG & DROP SORTABLE ─────────────────────────────
@@ -2160,6 +2414,11 @@ function makeSortable(container, itemSelector, onReorder) {
 loadData();
 renderDashboard();
 initCalendar();
+
+// App instalable y con modo sin conexión
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(e => console.warn('SW:', e)));
+}
 </script>
 </body>
 </html>
