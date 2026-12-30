@@ -21,7 +21,12 @@ y los datos en Firestore (`users/{uid}`).
 | `firestore.rules` | Seguridad: cada persona solo ve sus propios datos |
 | `firebase.json` | Configuración de publicación |
 
-## Publicar cambios (Firebase no se actualiza solo con GitHub)
+## Publicación automática
+Cada cambio que se sube a la rama `main` en GitHub se publica solo en
+<https://fitlog-julio.web.app> en uno o dos minutos (pestaña **Actions** de GitHub).
+Las reglas de seguridad (`firestore.rules`) no se publican solas: si cambian, usa los pasos de abajo.
+
+## Publicar a mano (también publica las reglas de seguridad)
 La forma más fácil, sin instalar nada:
 
 1. Entra a <https://shell.cloud.google.com> con la misma cuenta de Google de Firebase.
